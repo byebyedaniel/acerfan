@@ -1,0 +1,13 @@
+# local runtime files
+status.json
+*.tmp
+log.txt
+log.txt.old
+compat.txt
+
+# never commit firmware or dumps of it
+*.fd
+*.bin
+*.rom
+BIOS_*.zip
+BIOS_*.exe

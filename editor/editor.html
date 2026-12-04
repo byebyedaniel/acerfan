@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>acerfan</title>
+<style>
+  svg { max-width: 100%; height: auto; touch-action: none; }
+  svg text { font-family: inherit; font-size: 12px; }
+  .pt { cursor: grab; }
+  table input { width: 4.5em; }
+  td, th { padding: 2px 6px; text-align: right; }
+  th { font-weight: normal; }
+</style>
+</head>
+<body>
+
+<p><b>acerfan</b></p>
+<p><a href="#help">help</a> · <a href="https://github.com/USERNAME/acerfan">github</a></p>
+
+<hr>
+
+<p>status: <span id="status">not connected</span></p>
+<p>
+  <button id="connect">connect folder</button>
+  <span id="connectHint"></span>
+</p>
+<p>
+  presets:
+  <button data-preset="quiet">quiet</button>
+  <button data-preset="balanced">balanced</button>
+  <button data-preset="stock">stock</button>
+  · <label>open <input type="file" id="loadFile" accept=".json,application/json"></label>
+</p>
+
+<svg id="chart" viewBox="0 0 680 340" width="680" height="340" role="img" aria-label="fan curve chart"></svg>
+<p><small>solid is cpu, dashed is gpu. drag the squares.</small></p>
+
+<p>
+  <label><input type="checkbox" id="autoHyst" checked> step down</label>
+  <input type="number" id="hystGap" value="8" min="2" max="20" style="width:3.5em"> °c below step up
+</p>
+
+<table id="tbl">
+  <thead>
+    <tr><th>step</th><th>cpu up</th><th>cpu down</th><th>gpu up</th><th>gpu down</th><th>rpm</th></tr>
+  </thead>
+  <tbody></tbody>
+</table>
+
+<p>name: <input type="text" id="pname" value="Quiet" maxlength="40"></p>
+<p id="msg"></p>
+<p>
+  <button id="save">save</button>
+  <button id="download">download</button>
+</p>
+
+<hr>
+
+<div id="help">
+<p><b>help</b></p>
+<p>click connect folder and pick <code>C:\Users\Public\Documents\AcerFan</code> (edge or chrome). saves get applied in about 10 seconds. other browsers: download and put the file in that folder.</p>
+<p>up is the temp that moves the fans to the next step, down is where they fall back. 127 means never.</p>
+<p>it won't save a curve that never reaches 3000 rpm, lowers rpm as steps go up, or has step down temps above step up temps. if the background task rejects something, the status line says why and it keeps your old curve.</p>
+<p>stock preset or uninstall.ps1 gets you acer's curve back.</p>
+</div>
+
+<hr>
+<p><small><a href="https://mendozavideo.mov">daniel mendoza</a></small></p>
+
+<script>
+"use strict";
+
+// ---- presets -------------------------------------------------------------------------------
+const S = (cu, cd, gu, gd, rpm) => ({ cpuUp: cu, cpuDown: cd, gpuUp: gu, gpuDown: gd, rpm });
+const PRESETS = {
+  quiet: { name: "Quiet", steps: [
+    S(65, 0, 58, 0, 0), S(72, 55, 66, 50, 1700), S(78, 64, 72, 58, 2000), S(84, 70, 76, 64, 2300),
+    S(90, 76, 80, 70, 2600), S(95, 82, 84, 74, 3000), S(100, 88, 87, 78, 3500), S(127, 92, 127, 82, 4000),
+    S(127, 127, 127, 127, 4000), S(127, 127, 127, 127, 4000) ] },
+  balanced: { name: "Balanced", steps: [
+    S(55, 0, 50, 0, 0), S(62, 48, 58, 42, 1800), S(70, 56, 64, 50, 2100), S(78, 64, 70, 56, 2400),
+    S(85, 70, 76, 62, 2700), S(92, 77, 82, 68, 3100), S(98, 84, 86, 74, 3500), S(127, 90, 127, 80, 4000),
+    S(127, 127, 127, 127, 4000), S(127, 127, 127, 127, 4000) ] },
+  // Acer's normal-mode table (FANT mode 1) from EC firmware V14.0
+  stock: { name: "Stock", steps: [
+    S(47, 0, 46, 0, 0), S(50, 44, 50, 39, 1950), S(55, 48, 54, 47, 2100), S(58, 52, 60, 51, 2300),
+    S(62, 56, 65, 55, 2500), S(66, 59, 70, 61, 2750), S(84, 63, 75, 66, 3000), S(100, 71, 100, 71, 3250),
+    S(127, 127, 127, 127, 3250), S(127, 127, 127, 127, 3250) ] },
+};
+const clone = o => JSON.parse(JSON.stringify(o));
+let profile = clone(PRESETS.quiet);
+let live = null;            // last status.json
+let dir = null;             // FileSystemDirectoryHandle
+
+// ---- validation (mirrors Test-Profile in service/ecfan-core.ps1) ----------------------------
+function validate(p) {
+  const st = p.steps;
+  if (!Array.isArray(st) || st.length !== 10) return "profile must have exactly 10 steps";
+  let prev = -1;
+  for (let s = 0; s < 10; s++) {
+    const r = st[s];
+    for (const f of ["cpuUp", "cpuDown", "gpuUp", "gpuDown", "rpm"])
+      if (!Number.isInteger(r[f])) return `step ${s}: ${f} must be a whole number`;
+    for (const f of ["cpuUp", "gpuUp"]) if (r[f] < 40 || r[f] > 127) return `step ${s}: ${f} must be 40..127`;
+    for (const f of ["cpuDown", "gpuDown"]) if (r[f] < 0 || r[f] > 127) return `step ${s}: ${f} must be 0..127`;
+    // hysteresis only matters when the step actually changes fan speed (Acer's own table has same-speed filler rows)
+    const audible = s >= 1 && r.rpm !== st[s - 1].rpm;
+    if (audible && st[s - 1].cpuUp < 127 && r.cpuDown >= st[s - 1].cpuUp) return `step ${s}: cpu down must be below step ${s - 1} cpu up`;
+    if (audible && st[s - 1].gpuUp < 127 && r.gpuDown >= st[s - 1].gpuUp) return `step ${s}: gpu down must be below step ${s - 1} gpu up`;
+    if (r.rpm < 0 || r.rpm > 4500) return `step ${s}: rpm must be 0..4500`;
+    if (r.rpm < prev) return `step ${s}: rpm must not decrease`;
+    prev = r.rpm;
+  }
+  let top = -1;
+  for (let s = 1; s < 10; s++) if (st[s].rpm >= 3000) { top = s; break; }
+  if (top < 0) return "safety: curve must reach at least 3000 rpm";
+  for (let s = 0; s < top; s++) {
+    if (st[s].cpuUp > 100) return `safety: step ${s} cpu up above 100 °c would keep the fans below 3000 rpm`;
+    if (st[s].gpuUp > 90) return `safety: step ${s} gpu up above 90 °c would keep the fans below 3000 rpm`;
+  }
+  return null;
+}
+
+// ---- chart -------------------------------------------------------------------------------------
+const W = 680, H = 340, L = 56, R = 16, T = 14, B = 40;
+const TMIN = 30, TMAX = 110, RMAX = 4500;
+const X = t => L + (t - TMIN) / (TMAX - TMIN) * (W - L - R);
+const Y = r => T + (1 - r / RMAX) * (H - T - B);
+const tOf = x => TMIN + (x - L) / (W - L - R) * (TMAX - TMIN);
+const rOf = y => (1 - (y - T) / (H - T - B)) * RMAX;
+const svg = document.getElementById("chart");
+const NS = "http://www.w3.org/2000/svg";
+function el(name, attrs, text) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  svg.appendChild(e); return e;
+}
+
+// step function for one sensor: [{t, rpm, step}] where t = temp that switches INTO step
+function upPoints(kind) {
+  const st = profile.steps, pts = [];
+  for (let s = 1; s < 10; s++) {
+    const t = st[s - 1][kind + "Up"];
+    if (t >= 127) break;
+    pts.push({ t, rpm: st[s].rpm, step: s });
+  }
+  return pts;
+}
+function downPoints(kind) {
+  const st = profile.steps, pts = [];
+  for (let s = 1; s < 10; s++) {
+    if (st[s - 1][kind + "Up"] >= 127) break;
+    pts.push({ t: st[s][kind + "Down"], rpm: st[s].rpm, prevRpm: st[s - 1].rpm });
+  }
+  return pts;
+}
+function stepPath(pts) {
+  let d = `M ${X(TMIN)} ${Y(profile.steps[0].rpm)}`;
+  for (const p of pts) d += ` H ${X(Math.min(p.t, TMAX))} V ${Y(p.rpm)}`;
+  return d + ` H ${X(TMAX)}`;
+}
+
+function draw() {
+  svg.textContent = "";
+  // grid
+  for (let t = TMIN; t <= TMAX; t += 10) {
+    el("line", { x1: X(t), y1: T, x2: X(t), y2: H - B, stroke: "#ddd" });
+    el("text", { x: X(t), y: H - B + 16, "text-anchor": "middle" }, t + "°");
+  }
+  for (let r = 0; r <= RMAX; r += 500) {
+    el("line", { x1: L, y1: Y(r), x2: W - R, y2: Y(r), stroke: r % 1000 ? "#f0f0f0" : "#ddd" });
+    if (r % 1000 === 0) el("text", { x: L - 6, y: Y(r) + 4, "text-anchor": "end" }, r);
+  }
+  el("text", { x: (L + W - R) / 2, y: H - 6, "text-anchor": "middle" }, "temperature (°c)");
+  el("text", { x: 14, y: (T + H - B) / 2, "text-anchor": "middle", transform: `rotate(-90 14 ${(T + H - B) / 2})` }, "fan rpm");
+
+  // step-down markers (thin)
+  for (const [kind, dash] of [["cpu", ""], ["gpu", "5 4"]]) {
+    for (const p of downPoints(kind)) {
+      if (p.t <= TMIN) continue;
+      el("line", { x1: X(p.t), y1: Y(p.rpm), x2: X(p.t), y2: Y(p.prevRpm), stroke: "#999", "stroke-width": 1, "stroke-dasharray": dash || "2 2" });
+    }
+  }
+  // curves
+  el("path", { d: stepPath(upPoints("gpu")), fill: "none", stroke: "#000", "stroke-width": 1.5, "stroke-dasharray": "5 4" });
+  el("path", { d: stepPath(upPoints("cpu")), fill: "none", stroke: "#000", "stroke-width": 2 });
+
+  // live readout
+  if (live && ageSec(live) < 120) {
+    for (const [kind, dash] of [["cpu", ""], ["gpu", "5 4"]]) {
+      const t = live[kind];
+      if (t >= TMIN && t <= TMAX) {
+        el("line", { x1: X(t), y1: T, x2: X(t), y2: H - B, stroke: "#00e", "stroke-width": 1, "stroke-dasharray": dash });
+        el("text", { x: X(t) + 3, y: T + 10 + (kind === "gpu" ? 14 : 0), fill: "#00e" }, `${kind} ${t}°`);
+      }
+    }
+    const rpm = Math.max(live.fanA || 0, live.fanB || 0);
+    el("line", { x1: L, y1: Y(rpm), x2: W - R, y2: Y(rpm), stroke: "#00e", "stroke-width": 1 });
+  }
+
+  // draggable points
+  for (const kind of ["cpu", "gpu"]) {
+    for (const p of upPoints(kind)) {
+      const sz = 9;
+      const r = el("rect", { x: X(p.t) - sz / 2, y: Y(p.rpm) - sz / 2, width: sz, height: sz,
+        fill: kind === "cpu" ? "#000" : "#fff", stroke: "#000", class: "pt" });
+      r.addEventListener("pointerdown", ev => startDrag(ev, kind, p.step));
+      const tt = document.createElementNS(NS, "title");
+      tt.textContent = `${kind} step ${p.step}: ${p.t}°c → ${p.rpm} rpm`; r.appendChild(tt);
+    }
+  }
+}
+
+let drag = null;
+function svgPoint(ev) {
+  const pt = svg.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
+  return pt.matrixTransform(svg.getScreenCTM().inverse());
+}
+function startDrag(ev, kind, step) {
+  ev.preventDefault();
+  drag = { kind, step };
+  svg.setPointerCapture(ev.pointerId);
+}
+svg.addEventListener("pointermove", ev => {
+  if (!drag) return;
+  const p = svgPoint(ev), st = profile.steps, s = drag.step;
+  // temperature that enters step s lives in step s-1's "up"; keep it between neighbours
+  const lo = s >= 2 ? st[s - 2][drag.kind + "Up"] + 1 : 40;
+  const hiNext = s + 1 < 10 && st[s][drag.kind + "Up"] < 127 ? st[s][drag.kind + "Up"] - 1 : 126;
+  st[s - 1][drag.kind + "Up"] = Math.max(lo, Math.min(hiNext, Math.round(tOf(p.x))));
+  // rpm: snap to 50, keep monotonic
+  const rLo = st[s - 1].rpm, rHi = s + 1 < 10 ? st[s + 1].rpm : 4500;
+  st[s].rpm = Math.max(rLo, Math.min(rHi, Math.round(rOf(p.y) / 50) * 50));
+  if (document.getElementById("autoHyst").checked) applyHyst(drag.kind, s);
+  refresh();
+});
+svg.addEventListener("pointerup", () => { drag = null; });
+svg.addEventListener("pointercancel", () => { drag = null; });
+
+function applyHyst(kind, s) {
+  const gap = Math.max(2, Math.min(20, parseInt(document.getElementById("hystGap").value, 10) || 8));
+  const up = profile.steps[s - 1][kind + "Up"];
+  if (up < 127) profile.steps[s][kind + "Down"] = Math.max(0, up - gap);
+}
+
+// ---- table ---------------------------------------------------------------------------------
+const FIELDS = ["cpuUp", "cpuDown", "gpuUp", "gpuDown", "rpm"];
+function buildTable() {
+  const tb = document.querySelector("#tbl tbody");
+  tb.textContent = "";
+  profile.steps.forEach((r, s) => {
+    const tr = document.createElement("tr");
+    const th = document.createElement("td"); th.textContent = s; tr.appendChild(th);
+    for (const f of FIELDS) {
+      const td = document.createElement("td");
+      const inp = document.createElement("input");
+      inp.type = "number"; inp.value = r[f]; inp.step = f === "rpm" ? 50 : 1;
+      inp.dataset.step = s; inp.dataset.field = f;
+      if (s === 0 && (f === "cpuDown" || f === "gpuDown")) { inp.disabled = true; inp.title = "unused for step 0"; }
+      inp.addEventListener("change", onCell);
+      td.appendChild(inp); tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  });
+}
+function onCell(ev) {
+  const s = +ev.target.dataset.step, f = ev.target.dataset.field;
+  const v = parseInt(ev.target.value, 10);
+  profile.steps[s][f] = Number.isNaN(v) ? 0 : v;
+  if (document.getElementById("autoHyst").checked && (f === "cpuUp" || f === "gpuUp") && s + 1 < 10)
+    applyHyst(f.slice(0, 3), s + 1);
+  refresh();
+}
+function syncTable() {
+  document.querySelectorAll("#tbl input").forEach(inp => {
+    const v = profile.steps[+inp.dataset.step][inp.dataset.field];
+    if (document.activeElement !== inp) inp.value = v;
+  });
+}
+
+// ---- messages, refresh -------------------------------------------------------------------
+function refresh() {
+  profile.name = document.getElementById("pname").value.trim() || "Custom";
+  draw(); syncTable();
+  const err = validate(profile);
+  const msg = document.getElementById("msg");
+  msg.textContent = err ? err : "";
+  msg.style.color = err ? "#b00" : "";
+  document.getElementById("save").disabled = !!err || !dir;
+  document.getElementById("download").disabled = !!err;
+}
+function setProfile(p) {
+  profile = clone(p);
+  document.getElementById("pname").value = profile.name || "Custom";
+  buildTable(); refresh();
+}
+document.getElementById("pname").addEventListener("input", refresh);
+document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", () => setProfile(PRESETS[b.dataset.preset])));
+
+// ---- profile file format (same as service/profile.json) --------------------------------------
+function serialize(p) {
+  const pad = (v, n) => String(v).padEnd(n);
+  const rows = p.steps.map(r =>
+    `    { "cpuUp": ${pad(r.cpuUp + ",", 4)} "cpuDown": ${pad(r.cpuDown + ",", 4)} "gpuUp": ${pad(r.gpuUp + ",", 4)} "gpuDown": ${pad(r.gpuDown + ",", 4)} "rpm": ${pad(r.rpm, 4)} }`);
+  return `{\n  "name": ${JSON.stringify(p.name)},\n  "steps": [\n${rows.join(",\n")}\n  ]\n}\n`;
+}
+function parseProfile(text) {
+  const p = JSON.parse(text);
+  if (!p || !Array.isArray(p.steps)) throw new Error("not a acerfan profile");
+  p.steps = p.steps.map(r => ({ cpuUp: +r.cpuUp, cpuDown: +r.cpuDown, gpuUp: +r.gpuUp, gpuDown: +r.gpuDown, rpm: +r.rpm }));
+  return p;
+}
+document.getElementById("download").addEventListener("click", () => {
+  const blob = new Blob([serialize(profile)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "profile.json"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+document.getElementById("loadFile").addEventListener("change", async ev => {
+  const f = ev.target.files[0]; if (!f) return;
+  try { setProfile(parseProfile(await f.text())); }
+  catch (e) { alert("could not read that file: " + e.message); }
+});
+
+// ---- folder access (edge / chrome) ---------------------------------------------------------
+const fsOK = "showDirectoryPicker" in window;
+const idb = {
+  open: () => new Promise((res, rej) => { const r = indexedDB.open("acerfan", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }),
+  async get(k) { const db = await this.open(); return new Promise(res => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); },
+  async set(k, v) { const db = await this.open(); return new Promise(res => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = res; }); },
+};
+
+async function useDir(handle, fromClick) {
+  const opts = { mode: "readwrite" };
+  let perm = await handle.queryPermission(opts);
+  if (perm !== "granted" && fromClick) perm = await handle.requestPermission(opts);
+  if (perm !== "granted") return false;
+  dir = handle;
+  try { await idb.set("dir", handle); } catch (e) {}
+  try {
+    const fh = await dir.getFileHandle("profile.json");
+    setProfile(parseProfile(await (await fh.getFile()).text()));
+  } catch (e) { setStatus("no profile.json in that folder"); }
+  document.getElementById("connect").textContent = "change folder";
+  document.getElementById("connectHint").textContent = "";
+  pollStatus();
+  refresh();
+  return true;
+}
+
+document.getElementById("connect").addEventListener("click", async () => {
+  if (!fsOK) return;
+  try {
+    const saved = await idb.get("dir");
+    if (saved && !dir && await useDir(saved, true)) return;
+    const h = await window.showDirectoryPicker({ id: "acerfan", mode: "readwrite", startIn: "documents" });
+    await useDir(h, true);
+  } catch (e) { if (e.name !== "AbortError") setStatus("could not open folder: " + e.message); }
+});
+
+document.getElementById("save").addEventListener("click", async () => {
+  if (!dir || validate(profile)) return;
+  try {
+    const fh = await dir.getFileHandle("profile.json", { create: true });
+    const w = await fh.createWritable();
+    await w.write(serialize(profile)); await w.close();
+    savedAt = Date.now();
+    setStatus("saved, applying…");
+  } catch (e) { setStatus("save failed: " + e.message); }
+});
+
+// ---- live status ---------------------------------------------------------------------------
+let savedAt = 0;
+const ageSec = s => Math.round((Date.now() - Date.parse(s.time)) / 1000);
+function setStatus(t) { document.getElementById("status").textContent = t; }
+async function pollStatus() {
+  if (!dir) return;
+  try {
+    const fh = await dir.getFileHandle("status.json");
+    live = JSON.parse(await (await fh.getFile()).text());
+    const age = ageSec(live);
+    let t;
+    if (age > 60) t = `background task hasn't updated in ${age}s`;
+    else {
+      const rpm = Math.max(live.fanA || 0, live.fanB || 0);
+      t = `${live.profile} · step ${live.step} · cpu ${live.cpu}° · gpu ${live.gpu}° · ${rpm} rpm`;
+      if (live.profileOk === false && live.lastError) t = `rejected: ${live.lastError} (still on the old curve)`;
+      else if (savedAt && live.lastApplied && Date.parse(live.lastApplied) >= savedAt - 2000) { t = "applied · " + t; }
+    }
+    setStatus(t);
+  } catch (e) { live = null; setStatus("no status.json, is the task installed?"); }
+  draw();
+}
+setInterval(pollStatus, 5000);
+
+// ---- start ---------------------------------------------------------------------------------
+(async () => {
+  buildTable(); refresh();
+  if (!fsOK) {
+    document.getElementById("connect").disabled = true;
+    document.getElementById("connectHint").textContent = "(edge or chrome only)";
+    return;
+  }
+  try {
+    const saved = await idb.get("dir");
+    if (saved && await useDir(saved, false)) return;
+    if (saved) document.getElementById("connect").textContent = "reconnect folder";
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>

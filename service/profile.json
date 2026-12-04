@@ -1,0 +1,15 @@
+{
+  "name": "Quiet",
+  "steps": [
+    { "cpuUp": 65,  "cpuDown": 0,   "gpuUp": 58,  "gpuDown": 0,   "rpm": 0    },
+    { "cpuUp": 72,  "cpuDown": 55,  "gpuUp": 66,  "gpuDown": 50,  "rpm": 1700 },
+    { "cpuUp": 78,  "cpuDown": 64,  "gpuUp": 72,  "gpuDown": 58,  "rpm": 2000 },
+    { "cpuUp": 84,  "cpuDown": 70,  "gpuUp": 76,  "gpuDown": 64,  "rpm": 2300 },
+    { "cpuUp": 90,  "cpuDown": 76,  "gpuUp": 80,  "gpuDown": 70,  "rpm": 2600 },
+    { "cpuUp": 95,  "cpuDown": 82,  "gpuUp": 84,  "gpuDown": 74,  "rpm": 3000 },
+    { "cpuUp": 100, "cpuDown": 88,  "gpuUp": 87,  "gpuDown": 78,  "rpm": 3500 },
+    { "cpuUp": 127, "cpuDown": 92,  "gpuUp": 127, "gpuDown": 82,  "rpm": 4000 },
+    { "cpuUp": 127, "cpuDown": 127, "gpuUp": 127, "gpuDown": 127, "rpm": 4000 },
+    { "cpuUp": 127, "cpuDown": 127, "gpuUp": 127, "gpuDown": 127, "rpm": 4000 }
+  ]
+}
